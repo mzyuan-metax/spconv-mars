@@ -1,0 +1,189 @@
+from typing import Dict, Tuple, Union
+import math
+import numpy as np
+import torch
+
+import spconv.backend
+from spconv.utils import make_ntuple, make_tensor, make_divisible
+
+from .func import *
+
+from ..hpccconv_config import *
+from ..conv_config import *
+
+__all__ = ["hpcc_build_kernel_map_2d"]
+
+cta_M = 128
+cta_M_wgrad = 64
+
+
+def hpcc_build_kernel_map_2d(
+    _coords: torch.Tensor,
+    input_node_num: int,
+    kernel_volume: int,
+    kernel_size: Union[int, Tuple[int, ...]] = 2,
+    stride: Union[int, Tuple[int, ...]] = 2,
+    padding: Union[int, Tuple[int, ...]] = 0,
+    hashmap_keys: torch.Tensor = None,
+    hashmap_vals: torch.Tensor = None,
+    spatial_range: int = None,
+    mode="hashmap",
+    dataflow=HpccDataflow.ImplicitGEMM,
+    downsample_mode="spconv",
+    training: bool = False,
+    ifsort: bool = False,
+    generative: bool = False,
+    split_mask_num: int = 1,
+    split_mask_num_bwd: int = 1,
+    subm: bool = False
+) -> Dict:
+    from spconv.pytorch import functional as F
+
+    kmap = dict(
+        [
+            ("out_in_map", None),
+            ("coords", None),
+            ("sizes", None),
+            ("reorder_out_in_map", None),
+            ("reduced_sorted_mask", None),
+            ("reorder_loc", None),
+            ("nbmaps", None),
+            ("nbsizes", None),
+            ("input_mask", None),
+            ("output_mask", None),
+            ("hashmap_keys", hashmap_keys),
+            ("hashmap_vals", hashmap_vals),
+            ("origin_spatial_range", None),
+            ("new_spatial_range", None),
+            # [Fetch-on-Demand]: (quantified) neighbor addresses
+            ("nbaddrs", None),
+            ("qnbaddrs", None),
+            # [Fetch-on-Demand]: quantified mapsize
+            ("qmapsize", None),
+        ]
+    )
+
+    stride = make_ntuple(stride, ndim=2)
+    kernel_size = make_ntuple(kernel_size, ndim=2)
+    padding = make_ntuple(padding, ndim=2)
+    kmap["origin_spatial_range"] = spatial_range[1:]
+
+    if generative:
+        new_spatial_range = [0, 0]
+        for i in range(len(new_spatial_range)):
+            new_spatial_range[i] = (
+                (spatial_range[i + 1]  - 1) * stride[i] - 2 * padding[i] + kernel_size[i]
+            )
+    elif subm:
+        new_spatial_range = spatial_range[1:]
+    else:
+        new_spatial_range = [0, 0]
+        for i in range(len(new_spatial_range)):
+            new_spatial_range[i] = (
+                spatial_range[i + 1] + 2 * padding[i] - (kernel_size[i] - 1) - 1
+            ) // stride[i] + 1
+
+    kmap["new_spatial_range"] = new_spatial_range
+    new_spatial_range = spatial_range[:1] + tuple(new_spatial_range)
+    
+    stride = make_tensor(stride, dtype=torch.int, device=_coords.device)
+    padding = make_tensor(padding, dtype=torch.int, device=_coords.device)
+    kernel_size = make_tensor(kernel_size, dtype=torch.int, device=_coords.device)
+    if mode == "hashmap_on_the_fly":
+        if generative:
+            kmap = build_kmap_implicit_GEMM_hashmap_on_the_fly_2d(
+                kmap,
+                input_node_num,
+                _coords,
+                kernel_volume,
+                kernel_size,
+                stride,
+                padding=padding,
+                spatial_range=new_spatial_range,
+                cta_M=cta_M,
+                subm=subm,
+                transpose=generative,
+                ifsort=ifsort,
+                split_mask_num=split_mask_num,
+            )
+        elif dataflow == HpccDataflow.ImplicitGEMM:
+            kmap = build_kmap_implicit_GEMM_hashmap_on_the_fly_2d(
+                kmap,
+                input_node_num,
+                _coords,
+                kernel_volume,
+                kernel_size,
+                stride,
+                padding=padding,
+                spatial_range=new_spatial_range,
+                cta_M=cta_M,
+                subm=subm,
+                ifsort=ifsort,
+                split_mask_num=split_mask_num,
+            )
+
+        else:
+            raise ValueError(
+                "[Build kernel map] unsupported dataflow: {}".format(dataflow)
+            )
+
+    elif mode == "hashmap":
+        if dataflow == HpccDataflow.ImplicitGEMM:
+            kmap = build_kmap_implicit_GEMM_hashmap_2d(
+                kmap,
+                input_node_num,
+                _coords,
+                kernel_size,
+                stride,
+                padding=padding,
+                spatial_range=new_spatial_range,
+                cta_M=cta_M,
+                subm=subm,
+                ifsort=ifsort,
+                downsample_mode=downsample_mode,
+                generative=generative,
+                split_mask_num=split_mask_num,
+            )
+
+        else:
+            raise ValueError(
+                "[Build kernel map] unsupported dataflow: {}".format(dataflow)
+            )
+
+    elif mode == "grid":
+        assert 0, "grid mode is temporarily deprecated."
+
+    else:
+        raise ValueError("[Build kernel map] unknown mode: {}".format(mode))
+
+    if dataflow == HpccDataflow.ImplicitGEMM:
+        if training:
+            out_in_map_bwd = F.convert_transposed_out_in_map(
+                kmap["out_in_map"], make_divisible(kmap["sizes"][0], cta_M)
+            )
+            # bitmask_bwd = spconv.backend.derive_bitmask_from_out_in_map(
+            #     out_in_map_bwd, split_mask_num_bwd, kmap["sizes"][0]
+            # )
+            # sorted_mask_bwd, reorder_loc_bwd = torch.sort(bitmask_bwd, descending=True)
+            # reorder_loc_bwd = reorder_loc_bwd.to(torch.int32)
+            # reorder_out_in_map_bwd = spconv.backend.reorder_out_in_map_cuda(
+            #     out_in_map_bwd, reorder_loc_bwd
+            # )
+            # reduced_sorted_mask_bwd_wgrad = spconv.backend.reduce_bitmask_cuda(
+            #     sorted_mask_bwd, cta_M_wgrad
+            # )
+            # reduced_sorted_mask_bwd_dgrad = spconv.backend.reduce_bitmask_cuda(
+            #     sorted_mask_bwd, cta_M
+            # )
+        else:
+            out_in_map_bwd = None
+            # reorder_out_in_map_bwd = None
+            # reduced_sorted_mask_bwd_wgrad = None
+            # reduced_sorted_mask_bwd_dgrad = None
+            # reorder_loc_bwd = None
+        kmap["out_in_map_bwd"] = out_in_map_bwd
+        # kmap["reorder_out_in_map_bwd"] = reorder_out_in_map_bwd
+        # kmap["reduced_sorted_mask_bwd_wgrad"] = reduced_sorted_mask_bwd_wgrad
+        # kmap["reduced_sorted_mask_bwd_dgrad"] = reduced_sorted_mask_bwd_dgrad
+        # kmap["reorder_loc_bwd"] = reorder_loc_bwd
+    return kmap
