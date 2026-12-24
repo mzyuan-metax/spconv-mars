@@ -740,8 +740,22 @@ def hash_cpu_2d(coords: torch.Tensor) -> torch.Tensor:
 
 
 def kernel_hash_cuda(coords: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
-    """Hash of coords + offsets: [N, D] + [M, ndim] -> [N, M] int64."""
-    c = coords.long()[:, None, :] + offsets.long()[None, :, :]
+    """Hash of coords + offsets: [N, D] + [M, ndim] -> [N, M] int64.
+
+    Kernel offsets are spatial: when ``offsets`` is narrower than ``coords``
+    (e.g. [M, 3] spatial offsets against [N, 4] batch-prefixed coords), the
+    batch column is preserved from ``coords`` and the spatial offsets are
+    added — matching the reference backend contract verified by oracle probe.
+    """
+    c0 = coords.long()
+    o0 = offsets.long()
+    if o0.shape[-1] < c0.shape[-1]:
+        # spatial offsets: keep the batch column, add offsets to the rest
+        nd = c0.shape[-1] - o0.shape[-1]
+        batch = c0[:, None, :nd].expand(-1, o0.shape[0], nd)
+        c = torch.cat([batch, c0[:, None, nd:] + o0[None, :, :]], dim=-1)
+    else:
+        c = c0[:, None, :] + o0[None, :, :]
     N, M, D = c.shape
     return _hash_rows(c.reshape(-1, D)).reshape(N, M)
 
@@ -1049,7 +1063,8 @@ def _devoxelize_backward(grad_output: torch.Tensor, coords: torch.Tensor,
                              device=grad_output.device)
     for corner in range(min(8, weights.shape[1])):
         contrib = grad_output * weights[:, corner:corner + 1].to(grad_output.dtype)
-        block = torch.zeros(n_vox, 8 * C, dtype=grad_output.dtype,
+        # per-point blocks ([N, 8C]) scattered onto voxels via index_add_
+        block = torch.zeros(N, 8 * C, dtype=grad_output.dtype,
                             device=grad_output.device)
         block[:, corner * C:(corner + 1) * C] = contrib
         grad_feats.index_add_(0, voxel_of_point, block)
@@ -1123,6 +1138,22 @@ def downsample_cuda_2d(coords: torch.Tensor, coords_max: torch.Tensor,
 # CPU reference (spconvcpu) primitives
 # --------------------------------------------------------------------------
 
+_PAIR_SLOT_BITS = 20
+_PAIR_SLOT_MASK = (1 << _PAIR_SLOT_BITS) - 1
+
+
+def _encode_pair(row, slot):
+    """Encode an (input row, kernel slot) contribution into one int64."""
+    return (int(row) << _PAIR_SLOT_BITS) | int(slot)
+
+
+def _decode_pairs(pairs):
+    """Encoded ``(row << 20 | slot)`` entries -> (rows, slots) int64 arrays."""
+    import numpy as np
+    pairs = np.asarray(pairs, dtype=np.int64).reshape(-1)
+    return pairs >> _PAIR_SLOT_BITS, pairs & _PAIR_SLOT_MASK
+
+
 def getIndicePairs(indices, batch_size, out_shape, spatial_shape, ksize,
                    stride, padding, dilation, out_padding, subm, transpose,
                    use_hash):
@@ -1131,9 +1162,18 @@ def getIndicePairs(indices, batch_size, out_shape, spatial_shape, ksize,
     ``indices``: [N, ndim+1] numpy int array (batch, x, y, ...).  Returns
     ``(outids, indice_pairs, indice_pair_num)``:
     * ``outids``: [num_out, ndim+1] output voxel coordinates (batch, x, ...);
-    * ``indice_pairs``: flat int array of input row ids, grouped per output
-      voxel in kernel-offset order (holes skipped);
+    * ``indice_pairs``: flat int array of ``(input_row << 20) | kernel_slot``
+      encoded entries, grouped per output voxel (holes skipped; entries
+      sorted by kernel slot so each contribution aligns with its weight
+      slot -- the conv kernels decode the slot from the same encoding);
     * ``indice_pair_num``: [num_out] per-output contribution counts.
+
+    Forward mapping: output ``p`` gathers inputs ``q = p*stride +
+    off*dilation - padding``; an input row contributes to ``p`` when
+    ``(row + padding - off*dilation) % stride == 0``.  Transposed mapping
+    (adjoint of the forward, matching torch ``conv_transpose`` semantics):
+    input ``row`` scatters to outputs ``q = row*stride - padding +
+    off*dilation``.  Contributions falling outside ``out_shape`` are dropped.
     """
     import numpy as np
 
@@ -1156,48 +1196,72 @@ def getIndicePairs(indices, batch_size, out_shape, spatial_shape, ksize,
     coords = indices[:, 1:].astype(np.int64)
     ranges = [np.arange(int(k)) for k in ksize]
     mesh = np.meshgrid(*ranges, indexing="ij")
+    # slot order matches filters.reshape(-1, C_in, C_out) (C-order over the
+    # kernel dims): slot = kd*(Kh*Kw) + kh*Kw + kw.
     offs = np.stack([m.reshape(-1) for m in mesh], axis=1)  # [K, ndim]
+    out_shape = np.asarray(out_shape).reshape(-1)[:ndim].astype(np.int64)
+    spatial_shape = np.asarray(spatial_shape).reshape(-1)[:ndim].astype(np.int64)
 
     out_positions: Dict[tuple, list] = {}
-    if transpose:
-        # each input scatters to outputs: p = (q - padding + off) // stride
+    if subm:
+        # submanifold: outputs are exactly the input coords; each output
+        # gathers the kernel centered on it (effective padding = k // 2).
+        pad_eff = ksize // 2
+        lookup: Dict[tuple, int] = {}
         for i, row in enumerate(coords):
-            for o in offs:
-                t = row - padding + o * dilation
-                if np.any(t % stride != 0) or np.any(t < 0):
+            key_full = (int(indices[i, 0]), *row.tolist())
+            lookup[key_full] = i
+        for i, row in enumerate(coords):
+            key_full = (int(indices[i, 0]), *row.tolist())
+            entries = []
+            for slot, o in enumerate(offs):
+                q = row + o * dilation - pad_eff
+                if np.any(q < 0) or np.any(q >= spatial_shape):
                     continue
-                p = tuple((t // stride).tolist())
-                out_positions.setdefault(p, []).append(i)
-    else:
-        # forward: output p gathers inputs q = p*stride + off*dilation - padding
+                j = lookup.get((int(indices[i, 0]), *q.tolist()))
+                if j is not None:
+                    entries.append(_encode_pair(j, slot))
+            if entries:
+                out_positions[key_full] = entries
+    elif transpose:
+        # scatter: each input lands on q = row*stride - padding + off*dilation
         for i, row in enumerate(coords):
-            for o in offs:
+            for slot, o in enumerate(offs):
+                q = row * stride - padding + o * dilation
+                if np.any(q < 0) or np.any(q >= out_shape):
+                    continue
+                key_full = (int(indices[i, 0]), *q.tolist())
+                out_positions.setdefault(key_full, []).append(
+                    _encode_pair(i, slot))
+    else:
+        # gather: output p collects inputs q = p*stride + off*dilation - padding
+        for i, row in enumerate(coords):
+            for slot, o in enumerate(offs):
                 t = row + padding - o * dilation
                 if np.any(t % stride != 0) or np.any(t < 0):
                     continue
-                p = tuple((t // stride).tolist())
-                out_positions.setdefault(p, []).append(i)
+                p = t // stride
+                if np.any(p >= out_shape):
+                    continue
+                key_full = (int(indices[i, 0]), *p.tolist())
+                out_positions.setdefault(key_full, []).append(
+                    _encode_pair(i, slot))
 
     if not out_positions:
         return (np.zeros((0, ndim + 1), dtype=np.int64),
                 np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
     keys = sorted(out_positions.keys())
-    outids = np.array([[0] + list(k) for k in keys], dtype=np.int64)
-    # batch column: recover from any contributing input row
+    # keys are (batch, x, y, ...) -> outids rows already carry the batch col
+    outids = np.array([list(k) for k in keys], dtype=np.int64)
     pairs_list, counts_list = [], []
     for k in keys:
-        rows = out_positions[k]
+        # slot-major order (encoding keeps the row id recoverable)
+        rows = sorted(out_positions[k],
+                      key=lambda e: (e & _PAIR_SLOT_MASK, e >> _PAIR_SLOT_BITS))
         pairs_list.append(np.array(rows, dtype=np.int64))
         counts_list.append(len(rows))
     indice_pairs = np.concatenate(pairs_list)
     indice_pair_num = np.array(counts_list, dtype=np.int64)
-    # fill batch column from the first contributing input of each output
-    start = 0
-    for j, k in enumerate(keys):
-        cnt = counts_list[j]
-        first_row = int(indice_pairs[start])
-        outids[j, 0] = indices[first_row, 0]
-        start += cnt
     return outids, indice_pairs, indice_pair_num
 
 
@@ -1205,9 +1269,11 @@ def indiceConv(features, filters, indice_pairs, indice_pair_num,
                num_activate_out, inverse, subm):
     """CPU reference CSR convolution (numpy in, numpy float32 out).
 
-    ``filters`` is interpreted as [K, C_in, C_out] (kernel-slot major);
-    group ``j`` of ``indice_pairs`` aligns with kernel slots 0..K-1 with
-    holes skipped.
+    ``filters`` is interpreted as [K, C_in, C_out] (kernel-slot major) or
+    5-D [Kd, Kh, Kw, C_in, C_out]; ``indice_pairs`` entries are encoded
+    ``(input_row << 20) | kernel_slot`` (see ``getIndicePairs``).
+    Forward: ``out[j] = sum_e features[row_e] @ filters[slot_e]``.
+    Inverse (adjoint scatter): ``out[row_e] += features[j] @ filters[slot_e]``.
     """
     import numpy as np
 
@@ -1215,28 +1281,39 @@ def indiceConv(features, filters, indice_pairs, indice_pair_num,
     filters = np.asarray(filters, dtype=np.float64)
     if filters.ndim == 5:  # [Kd, Kh, Kw, C_in, C_out] -> [K, C_in, C_out]
         filters = filters.reshape(-1, filters.shape[-2], filters.shape[-1])
-    K = filters.shape[0]
     out = np.zeros((num_activate_out, filters.shape[-1]), dtype=np.float64)
     start = 0
-    for j in range(num_activate_out):
+    for j in range(len(indice_pair_num)):
         cnt = int(indice_pair_num[j])
         if cnt == 0:
             continue
-        rows = np.asarray(indice_pairs[start:start + cnt], dtype=np.int64)
-        k = min(cnt, K)
-        out[j] = (features[rows[:k]] * filters[:k]).sum(axis=0)
+        rows, slots = _decode_pairs(indice_pairs[start:start + cnt])
+        if inverse:
+            # scatter coarse features back onto the fine rows they cover
+            # (features[j] [Ci] @ filters[slots] [E, Ci, Co] -> [E, Co])
+            np.add.at(out, rows, features[j] @ filters[slots])
+        else:
+            out[j] = np.einsum("ec,eco->o", features[rows], filters[slots])
         start += cnt
     return out.astype(np.float32)
 
 
 def indiceConvBackward(features, filters, out_bp, indice_pairs,
                        indice_pair_num, inverse, subm):
-    """CPU reference CSR convolution backward (input + weight gradients)."""
+    """CPU reference CSR convolution backward (input + weight gradients).
+
+    Conventions follow ``indiceConv``.  Forward: ``dL/dfeatures[row_e] +=
+    out_bp[j] @ filters[slot_e].T`` and ``dL/dfilters[slot_e] += outer(
+    features[row_e], out_bp[j])``.  Inverse (adjoint of the scatter):
+    ``dL/dfeatures[j] = sum_e out_bp[row_e] @ filters[slot_e]``; the weight
+    gradient accumulates the same outer products.
+    """
     import numpy as np
 
     features = np.asarray(features, dtype=np.float64)
     filters = np.asarray(filters, dtype=np.float64)
     out_bp = np.asarray(out_bp, dtype=np.float64)
+    orig_filters_shape = filters.shape
     if filters.ndim == 5:
         filters = filters.reshape(-1, filters.shape[-2], filters.shape[-1])
     K, C_in, C_out = filters.shape
@@ -1247,13 +1324,22 @@ def indiceConvBackward(features, filters, out_bp, indice_pairs,
         cnt = int(indice_pair_num[j])
         if cnt == 0:
             continue
-        rows = np.asarray(indice_pairs[start:start + cnt], dtype=np.int64)
-        k = min(cnt, K)
-        input_bp[rows[:k]] += out_bp[j:j + 1] * filters[:k]
-        # filters_bp[i, c, o] += features[row_i, c] * out_bp[j, o]
-        filters_bp[:k] += np.stack(
-            [np.outer(features[rows[i], :], out_bp[j, :]) for i in range(k)])
+        rows, slots = _decode_pairs(indice_pairs[start:start + cnt])
+        if inverse:
+            input_bp[j] = np.einsum("eo,eco->c", out_bp[rows], filters[slots])
+            slot_contrib = np.einsum("c,eo->eco", features[j],
+                                     out_bp[rows])
+        else:
+            contrib = np.einsum("eo,eco->ec", out_bp[j:j + 1], filters[slots])
+            np.add.at(input_bp, rows, contrib)
+            slot_contrib = np.einsum("ec,eo->eco", features[rows],
+                                     out_bp[j:j + 1])
+        np.add.at(filters_bp, slots, slot_contrib)
         start += cnt
+    # restore the caller's weight layout (e.g. [Kd, Kh, Kw, Ci, Co]) so the
+    # autograd contract of the Python layer is satisfied
+    if filters_bp.shape != orig_filters_shape:
+        filters_bp = filters_bp.reshape(orig_filters_shape)
     return input_bp.astype(np.float32), filters_bp.astype(np.float32)
 
 
@@ -1264,11 +1350,11 @@ def indiceMaxPool(features, indice_pairs, indice_pair_num, num_activate_out):
     features = np.asarray(features, dtype=np.float64)
     out = np.zeros((num_activate_out, features.shape[1]), dtype=np.float64)
     start = 0
-    for j in range(num_activate_out):
+    for j in range(len(indice_pair_num)):
         cnt = int(indice_pair_num[j])
         if cnt == 0:
             continue
-        rows = np.asarray(indice_pairs[start:start + cnt], dtype=np.int64)
+        rows, _ = _decode_pairs(indice_pairs[start:start + cnt])
         out[j] = features[rows].max(axis=0)
         start += cnt
     return np.clip(out, 0, None).astype(np.float32)
@@ -1288,7 +1374,7 @@ def indiceMaxPoolBackward(features, out_features, out_bp, indice_pairs,
         cnt = int(indice_pair_num[j])
         if cnt == 0:
             continue
-        rows = np.asarray(indice_pairs[start:start + cnt], dtype=np.int64)
+        rows, _ = _decode_pairs(indice_pairs[start:start + cnt])
         is_max = features[rows] == out_features[j]
         contrib = np.where(is_max, out_bp[j:j + 1], 0.0)
         np.add.at(input_bp, rows, contrib)
