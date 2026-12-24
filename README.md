@@ -1,7 +1,5 @@
 # spconv-mars
 
-[中文版](README_CN.md)
-
 ## 1. Overview
 
 [SpConv](https://github.com/traveller59/spconv) is a spatial sparse convolution
@@ -25,8 +23,7 @@ extension, JIT, or architecture-specific kernel is required.
 
 | Branch | Version | Highlights |
 |---|---|---|
-| `main` | 2.1.0 | Baseline + Mars platform adaptation; functional-test closed loop (`mars/tests/run_all.sh`) |
-| `2.1.0` | 2.1.0 | Version branch for the upstream 2.1.0 tag |
+| `2.1.0` | 2.1.0 | This branch: upstream 2.1.0 baseline + Mars platform adaptation; functional-test closed loop (`mars/tests/run_all.sh`) |
 
 > The version line and release identifier (including the SDK version) live in
 > [AGENTS.md](AGENTS.md) and the tags; this section records upstream versions
