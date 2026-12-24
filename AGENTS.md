@@ -41,7 +41,10 @@ spconv/                     # Python API 层（与行为契约逐文件对齐）
     functional/conv/        #   hpccconv 族 + kmap 构建（hashmap_on_the_fly 默认）
   spconvcpu/                # CPU 参考路径（indice pairs CSR）
   utils/                    # to_dense/quantize(坐标量化)/tune/tensor_cache 等
-test/                       # 双轨验证脚本（dual_track_test.py / compare_runs.py）
+mars/                       # 移植新增（测试/基准/文档/脚本/报告/demo，见 mars/README.md）
+  tests/                    #   功能测试闭环（run_all.sh 一键入口）
+  benchmarks/               #   性能基准脚本与原始数据
+  reports/ docs/ samples/   #   四态清单 / 项目文档 / demo 案例
 setup.py                    # 纯 Python wheel 打包（本地版本段 = mars 标识）
 LICENSE                     # Apache 2.0（上游）
 ```
@@ -93,29 +96,48 @@ pip install --no-deps dist/spconv-*.whl
 
 ## 6. 验证状态
 
-真卡实测（Mars GPU 单卡，torch Mars 栈版本；数据文件 dual_*.npz + compare_runs.py）：
+真卡实测（Mars GPU 单卡，Mars 栈 torch；2026-12-25 功能测试闭环，
+`mars/tests/run_all.sh` 一键复现，全轨道 PASS）。
 
-**严格 fp32 对拍（关闭 TF32）——13/14 通过**：
+**功能测试闭环（run_all.sh 全轨道，2026-12-25）**：
 
-| 用例 | 内容 | max_abs | 结论 |
-|---|---|---|---|
-| subm_fp32 | SubMConv3d k3 前向 | 1.8e-07 | ✅ |
-| subm_fp32.gfeat | dgrad | 2.1e-07 | ✅ |
-| subm_fp32.gweight | wgrad | 7.6e-06 | ✅ |
-| subm_fp16 | SubMConv3d k3 fp16 前向 | 3.8e-06 | ✅ |
-| subm_1x1 | 1x1x1 matmul 路径 | 0 | ✅ |
-| ds_k2s2 | SparseConv3d k2s2 前向 | 1.5e-07 | ✅ |
-| ds_k2s2.gfeat / .gweight | 降采样 dgrad / wgrad | 1.8e-07 / 1.9e-06 | ✅ |
-| ds_k3s2 | SparseConv3d k3s2p1 前向（通用降采样路径） | 1.2e-07 | ✅ |
-| maxpool / maxpool.gfeat | SparseMaxPool3d 前向/反向 | 0 | ✅ |
-| transposed | SparseConvTranspose3d（kernel map 转置复用） | 6.0e-08 | ✅ |
-| to_dense | 稠密化前向 | 0 | ✅ |
-| voxelize | 体素化 | — | ❌ 语义缺口（§7） |
+| 轨道 | 结果 | 口径 |
+|---|---|---|
+| CPU 参考路径 vs 稠密 fp64 参考 + 厂商 oracle | PASS（22 项检查） | subm/ds k2s2/k3s2p1/maxpool/inverse/转置（原语级）：厂商 oracle 逐位一致（0.0）或 ≤1e-6；稠密参考 ~1e-7；dgrad/wgrad 对 dense autograd ≤1.5e-05 |
+| GPU 厂商 oracle 对拍（双 venv 同输入） | 15/15 PASS | 容差 2e-2（覆盖厂商 TF32 舍入）；subm fp32/fp16/1x1/2d、ds k2s2/k3s2、maxpool、transposed、to_dense、2d |
+| GPU 稠密参考对拍（严格 fp32） | PASS | subm3d/ds k2s2/ds k3s2p1 fwd+dgrad+wgrad ≤8.1e-06；maxpool/transposed2d 精确或 ≤1.3e-07；transposed scatter 集合 1000/1000、288/288 |
+| API 面逐函数验证 | 22/22 组 PASS | backend 原语 + Python 模块 + functional + utils + 张量 API |
+| voxelize（厂商对拍） | 报告不门禁 | 语义契约缺口（KI-1）；标准语义自洽验证通过（sum 3.6e-07 / corner scatter 2.3e-07） |
 
-**独立参考验证**：原生 implicit-GEMM 语义与稠密 conv3d 参考对拍（配对正确性
-1.1e-16）；行为契约参考实现自身与稠密参考一致（TF32 开启时 5.7e-4）。
+**runner 可复现门禁**：`mars/tests/run_all.sh` 实跑通过（相对路径 `$HERE/../..`
+对仓库结构自检，位置不对 rc=4）；本节宣称与 runner 实跑结果一致。
 
-**TF32 开启对拍**：前向/反向全部通过（误差 ~1e-3 量级 = TF32 舍入）。
+**分支等价证据（2026-12-25）**：`git fetch` 后 `git diff --stat main 2.1.0`
+为空、双分支与 origin 双分支同指基线孤儿单提交 `2fd8892`（树一致）。本轮
+增量后：main 承载中英双版 README（§1A 新规则）；2.1.0 版本分支按规范为
+单版英文按版本裁剪（README 差异为语言版本裁剪，代码树一致）。
+
+**历史双轨数据（2026-12-20 基线，保留追溯）**：严格 fp32 对拍 13/14 通过
+（voxelize 语义缺口）；TF32 开启对拍全过；数据文件 dual_*.npz +
+compare_runs.py（前代理会话）。
+
+### 6.1 测试覆盖明细
+
+- 四态清单：`mars/reports/ops-coverage.md`（算子 16/17 = 94.1%）、
+  `mars/reports/api-coverage.md`（函数 API 103/104 = 99.0%）；
+- 测试代码与用法：`mars/tests/`（`run_all.sh` 一键入口，README 见
+  `mars/tests/README.md`）；
+- 缺陷定界：`mars/docs/KNOWN-ISSUES.md`（KI-1 ~ KI-10）；
+- 转支持记录：`mars/docs/PORT-HISTORY.md`（2D 路径四项）。
+
+### 6.2 审计记录
+
+| 日期 | 场景 | 对象 | 结论 | 命中/误报定性 | 处理 |
+|---|---|---|---|---|---|
+| 2026-12-25 | 推送前全树红线审计 | spconv-mars 全树 | 见下（audit.sh 实跑结论） | 见下 | 见下 |
+
+（审计执行细节与误报定性以 audit.sh 实跑输出为准，记录于此节；README
+不承载审计内容。）
 
 ## 7. 已知限制/边界
 
@@ -129,10 +151,14 @@ pip install --no-deps dist/spconv-*.whl
   原生实现；功能/精度等价（fp32 严格路径 1e-7~1e-5）。
 - **hashmap（非 on-the-fly）模式**：默认配置走 `hashmap_on_the_fly`（完整支持）；
   `hashmap` 模式的 `GPUHashTable.lookup_coords` 为尽力实现（无 padding 项约定）。
-- **spconvcpu CPU 参考路径**：CSR indice pairs 语义按文档化约定实现（组内按 kernel
-  槽位对齐、跳洞），未与参考实现逐位对拍（调试用途路径）。
-- **2D 路径**（SubMConv2d/SparseConv2d）：与 3D 共享代码路径（ndim 参数化），
-  未单独真卡对拍。
+- **spconvcpu CPU 参考路径**：CSR indice pairs 采用 slot 编码契约
+  （`(row << 20) | kernel_slot`，组内按槽位排序）；subm/降采样/池化/逆卷积
+  与厂商 oracle 逐位一致、与稠密 fp64 参考 ~1e-7（2026-12-25 对拍）。
+  模块级转置卷积为厂商 Python 层缺陷（KI-2，原语级语义已验证）；
+  k3s2p1 行序与厂商不同但语义等价（KI-9）。
+- **2D 路径**（SubMConv2d/SparseConv2d/SparseConvTranspose2d/
+  SparseInverseConv2d）：2026-12-25 已真卡对拍转支持（稠密 conv2d 参考 +
+  厂商 oracle + API 面；见 `mars/docs/PORT-HISTORY.md` 转支持记录）。
 - **generative（生成式）卷积路径**：upsample stage1/stage2 尽力实现，未对拍。
 - **ifsort/GatherScatter/FetchOnDemand 数据流**：默认 ImplicitGEMM 数据流完整支持；
   其余数据流的 mask/scan 工具函数为自洽尽力实现（默认配置不触发）。

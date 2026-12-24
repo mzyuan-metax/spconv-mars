@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test artifacts (reproducible via mars/tests/run_all.sh)
+mars/tests/out/
+
+# Local artifacts
+*.npz.tmp
+.DS_Store

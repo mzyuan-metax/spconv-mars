@@ -1,0 +1,8 @@
+# spconv-mars 运行依赖（单一事实源；精确版本 = 真机验证版本）
+# torch 由 Mars HTHPCC 栈提供（venv 基座），不在此重复锁定。
+# 安装：bash mars/scripts/install_deps.sh（离线感知）
+numpy==2.5.5
+tqdm==4.70.2
+rootpath==0.1.1
+backports.cached-property==1.0.2
+typing-extensions==4.16.0

@@ -1,95 +1,184 @@
 # spconv-mars
 
-## 概述
+[中文版](README_CN.md)
 
-[SpConv](https://github.com/traveller59/spconv) 是一个空间稀疏卷积（spatial sparse
-convolution）库，面向点云/体素 3D 检测场景（SECOND、VoxelNet、CenterPoint 等模型族），
-提供子流形卷积（SubM）、降采样/转置/逆卷积、稀疏最大池化、体素化等算子，支持
-fp32/fp16 训练与推理。上游采用 Apache 2.0 许可。
+## 1. Overview
 
-本仓库是 SpConv 2.1.0 在 **Mars HTHPCC** 栈上的源码移植版本，版本线标识：
-**spconv2.1.0-hpcc3.10.2.6**。
+[SpConv](https://github.com/traveller59/spconv) is a spatial sparse convolution
+library for 3D point-cloud / voxel perception (the sparse-operator surface of
+the SECOND / VoxelNet / CenterPoint detection model families): submanifold
+convolution, downsampling / transposed / inverse convolution, sparse max
+pooling, voxelization, and the surrounding tensor / kernel-map tooling, with
+fp32/fp16 training and inference support. Upstream is Apache 2.0 licensed.
 
-移植形态说明：本版本以**纯 PyTorch 原语后端**（`spconv/backend.py`）实现全部算子语义
-（implicit-GEMM 稀疏卷积 = gather + matmul + 按输出聚合；dgrad/wgrad 复用同一映射），
-Python API 层与目标行为契约逐文件对齐，**无需任何编译扩展**，在 Mars GPU 上直接以
-Python wheel 形式安装运行。稀疏卷积的 gather/scatter 语义完全建立在 Mars GPU 支持的
-索引/排序/矩阵乘原语之上，无架构相关内核依赖。
+This repository ports SpConv 2.1.0 to the **Mars HTHPCC** stack. The port is
+delivered as a **pure PyTorch-primitive backend** (`spconv/backend.py`
+replaces the compiled extension): every operator is implemented on torch
+primitives (index_add_/searchsorted/argsort/matmul/einsum), the Python API
+layer is byte-identical to the behavioral contract, and no compilation
+extension, JIT, or architecture-specific kernel is required.
 
-## 特性
+> Upstream source: [traveller59/spconv](https://github.com/traveller59/spconv)
+> (Apache 2.0).
 
-支持项（Mars GPU，真卡验证）：
+### Versions
 
-- `SubMConv3d` / `SubMConv2d` 子流形卷积（前向 + 反向 dgrad/wgrad）
-- `SparseConv3d` / `SparseConv2d` 降采样稀疏卷积（stride>1，hashmap kernel map）
-- `SparseConvTranspose3d` / `SparseInverseConv3d` 转置/逆卷积（经 kernel map 转置复用）
-- `SparseMaxPool3d` 稀疏最大池化（前向 + 反向）
-- 1x1x1 卷积（matmul 快路径）、`to_dense` 稠密化（前向 + 反向）
-- 空间哈希工具面：`sphash` / `sphashquery` / `spcount` / kernel hash
-- 体素化 `spvoxelize` / 反体素化 `spdevoxelize`（标准求和/角点加权语义，见已知限制）
-- `spconv.spconvcpu` CPU 参考路径（indice pairs CSR 卷积/池化）
-- dtype：fp32、fp16 验证通过；其余 dtype 按 matmul 后端能力尽力支持
-- kernel map 模式：`hashmap_on_the_fly`（默认，完整支持）；`hashmap` 模式尽力支持
+| Branch | Version | Highlights |
+|---|---|---|
+| `main` | 2.1.0 | Baseline + Mars platform adaptation; functional-test closed loop (`mars/tests/run_all.sh`) |
+| `2.1.0` | 2.1.0 | Version branch for the upstream 2.1.0 tag |
 
-不支持项（如实说明）：
+> The version line and release identifier (including the SDK version) live in
+> [AGENTS.md](AGENTS.md) and the tags; this section records upstream versions
+> only.
 
-- INT8/FP8/FP4 数值量化卷积内核——上游 2.1.0 版本线本身不含数值量化内核
-  （`utils/quantize.py` 仅为坐标体素量化的纯 numpy 工具，非数值量化）
-- tensor core 加速路径——本移植为纯 PyTorch 原语实现，性能低于厂商原生 kernel
-  实现（功能等价，性能非等价）
-- NVRTC 运行时 JIT 内核编译（上游 2.2+ 特性，不在 2.1.0 版本线）
+## 2. Features
 
-## 编译
+**Supported** (verified on real Mars GPU hardware):
 
-纯 Python wheel，无编译步骤：
+- `SubMConv3d` / `SubMConv2d` submanifold convolution (forward + dgrad/wgrad)
+- `SparseConv3d` / `SparseConv2d` downsampling sparse convolution
+  (stride>1, hashmap kernel map)
+- `SparseConvTranspose3d` / `SparseConvTranspose2d` transposed convolution
+  (kernel-map transpose reuse)
+- `SparseInverseConv3d` / `SparseInverseConv2d` inverse convolution
+  (shares the transposed kernel-map path)
+- `SparseMaxPool3d` sparse max pooling (forward + backward)
+- 1x1x1 convolution (matmul fast path), `to_dense` densification (forward)
+- Spatial-hash tooling: `sphash` / `sphashquery` / `spcount` / kernel hash
+- Voxelization `spvoxelize` / devoxelize `spdevoxelize` (standard
+  per-voxel-sum / corner-weighted semantics)
+- `spconv.spconvcpu` CPU reference path (CSR indice-pairs convolution /
+  pooling)
+- BEV helper modules: `ToBEVHeightCompression` / `ToDenseBEVConvolution`
+  (execution verified; input contract per detection-pipeline context)
+
+**Not supported / known limitations**:
+
+- Module-level CPU transposed convolution (`spconvcpu`): vendor Python-layer
+  defect (cached pair indices reference the original fine rows); the
+  transposed semantics are verified at the backend-primitive level
+- `voxelize` / `devoxelize` bit-exact contract with the reference
+  implementation undetermined; standard semantics are implemented and
+  self-consistency verified
+- `points_to_voxel_*` utility family: reference-numpy form; the vendor
+  native uses a different (buffer-style in-place) signature; no internal
+  callers in the wheel
+- `ToBEVConvolution.forward`: vendor Python-layer defect (float index);
+  instantiation works
+- Performance is not equivalent: the pure PyTorch-primitive backend has no
+  tensor-core-specific kernel optimization (functional/precision equivalence
+  holds; throughput is lower than native — see `mars/PERF.md`)
+- Generative convolution path, non-on-the-fly hashmap mode, and non-default
+  dataflows (ifsort/GatherScatter/FetchOnDemand) are best-effort
+  self-consistent implementations (default ImplicitGEMM dataflow is fully
+  supported)
+
+## 3. Functionality
+
+Core capabilities / use cases:
+
+- Sparse 3D detection feature extraction (SECOND/VoxelNet backbones):
+  voxelization → submanifold conv stack → downsampling → BEV pooling
+- Point-cloud sparse tensor operations: `SparseConvTensor` / `SparseTensor`,
+  kernel-map building (subm / downsample / upsample, 3D & 2D), implicit-GEMM
+  convolution with automatic dgrad/wgrad
+- Sparse max pooling and densification (`to_dense`) for BEV heads
+- Spatial hashing utilities for kernel-map construction and queries
+- CPU reference path (CSR indice pairs) for debugging / semantic checks
+
+**Test coverage** (real-card, reproducible via `mars/tests/run_all.sh`):
+
+| Coverage category | Coverage | List |
+|---|---|---|
+| Operators | 16/17 (94.1%) | [ops-coverage.md](mars/reports/ops-coverage.md) |
+| Function API | 103/104 (99.0%) | [api-coverage.md](mars/reports/api-coverage.md) |
+
+> Operator track: vendor-oracle dual-venv comparison (tolerance 2e-2, covers
+> vendor TF32 rounding) + independent dense torch references (strict fp32,
+> tolerance 1e-4~1e-5) + CPU reference path vs dense fp64 references and
+> vendor oracle. The single unsupported item and the pending-deep-dive items
+> (four-state ⏳, excluded from the denominator) are listed with concrete
+> reasons in the list files.
+
+## 4. Prompt
+
+Copy the following prompt to an AI agent (full version and constraints in
+[mars/PROMPT.md](mars/PROMPT.md)):
+
+```text
+Install and verify spconv on a Mars HTHPCC real-machine environment,
+executing in order and reporting each step; stop on failure:
+1. Detect the runtime environment: check GPU driver / SDK presence;
+2. Obtain the source: git clone https://github.com/mzyuan-metax/spconv-mars.git;
+3. Build: python setup.py bdist_wheel (pure Python wheel, no compilation
+   extension);
+4. Install: pip install --no-deps --no-build-isolation --force-reinstall
+   dist/spconv-*.whl;
+5. Run the demo and verify: bash mars/tests/run_all.sh, then
+   CUDA_VISIBLE_DEVICES=1 python mars/samples/second_bev_demo/second_bev_demo.py.
+```
+
+## 5. Build
 
 ```bash
-pip install ./dist/spconv-2.1.0+spconv2.1.0.hpcc3.10.2.6-py3-none-any.whl
-# 或源码安装
-pip install .
+git clone https://github.com/mzyuan-metax/spconv-mars.git
+cd spconv-mars
+python setup.py bdist_wheel
+pip install --no-deps --no-build-isolation --force-reinstall dist/spconv-*.whl
 ```
 
-前置条件：Python >= 3.8；PyTorch（Mars HTHPCC 栈版本）；numpy、tqdm、rootpath、
-backports.cached-property、typing-extensions。完整环境口径见 AGENTS.md §4。
+Details: [mars/QUICK_START.md](mars/QUICK_START.md).
 
-## 验证
-
-双轨验证（真卡，Mars GPU）：
+## 6. Verification
 
 ```bash
-# 轨道 1：vs 独立稠密卷积参考（torch conv3d 语义）
-# 轨道 2：vs 行为契约参考实现同输入对拍
-python test/dual_track_test.py     # OUT_TAG/OUT_DIR 环境变量控制输出
-python test/compare_runs.py <ref.npz> <port.npz>
+cd mars/tests
+bash run_all.sh
 ```
 
-测试条件：Mars GPU 单卡；fp32 严格路径（关闭 TF32）与 fp16 路径分别对拍；
-逐项结果数据见 AGENTS.md §6。
+Details and per-track interpretation: [mars/QUICK_START.md](mars/QUICK_START.md)
+and [AGENTS.md](AGENTS.md) §6.
 
-## 运行
+## 7. Run (Demo)
 
-```python
-import torch
-import spconv.pytorch as spconv
-
-# 构造稀疏体素输入
-coords = torch.tensor([[0, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], dtype=torch.int32)
-feats = torch.randn(3, 16)
-inp = spconv.SparseConvTensor(feats, coords, (4, 4, 4), batch_size=1).cuda()
-
-conv = spconv.SubMConv3d(16, 32, kernel_size=3, indice_key="subm").cuda()
-out = conv(inp)          # 前向
-loss = out.features.sum(); loss.backward()   # 反向（dgrad + wgrad）
+```bash
+cd mars/samples/second_bev_demo
+CUDA_VISIBLE_DEVICES=1 python second_bev_demo.py
 ```
 
-更多算子（降采样卷积、转置卷积、最大池化、体素化）用例见 `test/` 目录脚本。
+A SECOND-style sparse 3D detection backbone demo (voxelization → submanifold
+conv stack → 3x downsampling → BEV pooling → detection-head heatmap) on a
+synthetic point cloud; the real-run output is recorded in `result.npz`.
+Case list: [mars/samples/README.md](mars/samples/README.md).
 
-## Release 情况
+## 8. Requirements
 
-- tag：`v2.1.0`（与上游同名），孤儿单提交。
-- Release 附件：预编译 wheel `spconv-2.1.0+spconv2.1.0.hpcc3.10.2.6-py3-none-any.whl`
-  （本地版本段 = mars 版本标识）。
-- 许可：Apache License 2.0（见 LICENSE）；上游引用格式见上游仓库 README。
+- **Hardware**: Mars GPU (one card for testing; shared-machine GPU lock
+  discipline applies)
+- **Software baseline**: HTHPCC SDK ≥ 3.10.2; Mars-stack torch (provided by
+  the platform environment)
+- **Key dependencies** (exact versions in
+  [mars/requirements.txt](mars/requirements.txt); installer
+  [mars/scripts/install_deps.sh](mars/scripts/install_deps.sh),
+  offline-aware):
+
+| Dependency | Version |
+|---|---|
+| numpy | 2.5.5 |
+| tqdm | 4.70.2 |
+| rootpath | 0.1.1 |
+| backports.cached-property | 1.0.2 |
+| typing-extensions | 4.16.0 |
+
+## 9. Release status
+
+- Tag `v2.1.0` + prebuilt wheel attachment on the
+  [Releases page](https://github.com/mzyuan-metax/spconv-mars/releases)
+  (`spconv-2.1.0+spconv2.1.0-hpcc3.10.2.6-py3-none-any.whl`).
+- License: Apache 2.0 (upstream); upstream citation information is kept in
+  the upstream README backup
+  [mars/README.orig.md](mars/README.orig.md).
 
 ## Disclaimer / 免责声明
 
