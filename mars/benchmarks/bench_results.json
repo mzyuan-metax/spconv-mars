@@ -1,0 +1,24 @@
+{
+ "iters": 50,
+ "device": "Mars GPU",
+ "tf32": false,
+ "subm3d": {
+  "ms": 5.235,
+  "voxels": 60000,
+  "gflops": 1267.51
+ },
+ "ds3d": {
+  "ms": 0.813,
+  "voxels_out": 28522,
+  "gflops": 1149.67
+ },
+ "maxpool": {
+  "ms": 1.007
+ },
+ "dense3d_k3": {
+  "ms": 1.28,
+  "gflops": 45281.1,
+  "grid": 64,
+  "batch": 2
+ }
+}
