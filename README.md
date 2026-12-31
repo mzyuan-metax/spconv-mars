@@ -4,19 +4,22 @@
 
 ## 1. Overview
 
-[SpConv](https://github.com/traveller59/spconv) is a spatial sparse convolution
-library for 3D point-cloud / voxel perception (the sparse-operator surface of
-the SECOND / VoxelNet / CenterPoint detection model families): submanifold
-convolution, downsampling / transposed / inverse convolution, sparse max
-pooling, voxelization, and the surrounding tensor / kernel-map tooling, with
-fp32/fp16 training and inference support. Upstream is Apache 2.0 licensed.
-
-This repository ports SpConv 2.1.0 to the **Mars HTHPCC** stack. The port is
-delivered as a **pure PyTorch-primitive backend** (`spconv/backend.py`
-replaces the compiled extension): every operator is implemented on torch
-primitives (index_add_/searchsorted/argsort/matmul/einsum), the Python API
-layer is byte-identical to the behavioral contract, and no compilation
-extension, JIT, or architecture-specific kernel is required.
+1. **What SpConv is**: a spatial sparse convolution library for 3D
+   point-cloud / voxel perception (the sparse-operator surface of the
+   SECOND / VoxelNet / CenterPoint detection model families) — submanifold
+   convolution, downsampling / transposed / inverse convolution, sparse max
+   pooling, voxelization, and the surrounding tensor / kernel-map tooling,
+   with fp32/fp16 training and inference support. Upstream is Apache 2.0
+   licensed.
+2. **What this repo is**: a port of SpConv 2.1.0 to the **Mars HTHPCC**
+   stack. The upstream pccm/cumm code-generation architecture is incompatible
+   with the target toolchain (the direct-build route was rejected), so the
+   port is delivered as a **pure PyTorch-primitive backend**
+   (`spconv/backend.py` replaces the compiled extension).
+3. **Port form**: every operator runs on torch primitives
+   (index_add_/searchsorted/argsort/matmul/einsum); the Python API layer is
+   unchanged (byte-identical to the behavioral contract); no compilation
+   extension, JIT, or architecture-specific kernel is required.
 
 > Upstream source: [traveller59/spconv](https://github.com/traveller59/spconv)
 > (Apache 2.0).

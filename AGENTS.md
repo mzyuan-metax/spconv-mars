@@ -135,6 +135,7 @@ compare_runs.py（前代理会话）。
 | 日期 | 场景 | 对象 | 结论 | 命中/误报定性 | 处理 |
 |---|---|---|---|---|---|
 | 2026-12-25 | 推送前全树红线审计 | spconv-mars 全树 | 见下（audit.sh 实跑结论） | 见下 | 见下 |
+| 2026-12-31 | README 对齐分支推送前全树审计 + --text | docs/readme-align-105 树 | AUDIT PASS | 零真命中；README SDK 版本串均为豁免形态（§5.2 例外①「SDK ≥ 3.10.2」最低约束、例外② wheel 包文件名）；mzyuan-metax 链接=白名单；AGENTS 型号/架构编号字面量核查=零命中 | 通过，PR 开至 main |
 
 （审计执行细节与误报定性以 audit.sh 实跑输出为准，记录于此节；README
 不承载审计内容。）
