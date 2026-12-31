@@ -4,16 +4,17 @@
 
 ## 1. 概述
 
-[SpConv](https://github.com/traveller59/spconv) 是一个空间稀疏卷积（spatial
-sparse convolution）库，面向点云/体素 3D 检测场景（SECOND、VoxelNet、
-CenterPoint 等模型族的稀疏算子面），提供子流形卷积、降采样/转置/逆卷积、
-稀疏最大池化、体素化等算子及配套张量/kernel map 工具，支持 fp32/fp16
-训练与推理。上游采用 Apache 2.0 许可。
-
-本仓库是 SpConv 2.1.0 在 **Mars HTHPCC** 栈上的移植，形态为**纯 PyTorch
-原语后端**（`spconv/backend.py` 替换编译扩展）：全部算子以 torch 原语
-（index_add_/searchsorted/argsort/matmul/einsum）实现，Python API 层与行为
-契约逐字节一致，无需任何编译扩展、JIT 或架构相关内核。
+1. **SpConv 是什么**：空间稀疏卷积（spatial sparse convolution）库，面向
+   点云/体素 3D 检测场景（SECOND、VoxelNet、CenterPoint 等模型族的稀疏
+   算子面）——子流形卷积、降采样/转置/逆卷积、稀疏最大池化、体素化等
+   算子及配套张量/kernel map 工具，支持 fp32/fp16 训练与推理。上游采用
+   Apache 2.0 许可。
+2. **本仓库是什么**：SpConv 2.1.0 在 **Mars HTHPCC** 栈上的移植——上游
+   pccm/cumm 代码生成架构与目标工具链不兼容（直接构建路线已否决），移植
+   形态为**纯 PyTorch 原语后端**（`spconv/backend.py` 替换编译扩展）。
+3. **移植形态**：全部算子以 torch 原语实现
+   （index_add_/searchsorted/argsort/matmul/einsum）；Python API 层零改动
+   （与行为契约逐字节一致）；无需任何编译扩展、JIT 或架构相关内核。
 
 > 上游源：[traveller59/spconv](https://github.com/traveller59/spconv)
 > （Apache 2.0）。
