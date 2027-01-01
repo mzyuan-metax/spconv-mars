@@ -7,7 +7,7 @@
 - **项目**：[SpConv](https://github.com/traveller59/spconv) 空间稀疏卷积库（3D 检测域：
   SECOND/VoxelNet/CenterPoint 模型族的稀疏算子面），上游 Apache 2.0。
 - **内部版本线**：上游 2.1.0；目标栈 Mars HTHPCC（htcore 架构，Mars GPU）。
-- **mars 版本标识**：`spconv2.1.0-hpcc3.10.2.6`（README 版本线 / wheel 本地版本段 /
+- **mars 版本标识**：`spconv2.1.1-hpcc3.10.2.6`（README 版本线 / wheel 本地版本段 /
   本条目三处一致）。
 - **移植形态**：纯 PyTorch 原语后端（`spconv/backend.py` 替换编译扩展），Python API 层
   与行为契约逐文件对齐；无编译扩展、无 JIT、无架构相关内核。
@@ -54,7 +54,7 @@ LICENSE                     # Apache 2.0（上游）
 无编译步骤（纯 Python wheel）。构建与安装：
 
 ```bash
-python setup.py bdist_wheel        # 产物 dist/spconv-2.1.0+spconv2.1.0.hpcc3.10.2.6-py3-none-any.whl
+python setup.py bdist_wheel        # 产物 dist/spconv-2.1.1+spconv2.1.1.hpcc3.10.2.6-py3-none-any.whl
 pip install --no-deps dist/spconv-*.whl
 ```
 
